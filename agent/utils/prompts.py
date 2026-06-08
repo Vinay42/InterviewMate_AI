@@ -25,7 +25,9 @@ def build_interview_context_instruction(questions: list[str], extra_instruction:
     numbered = "\n".join(f"{i + 1}. {q}" for i, q in enumerate(questions))
     base = (
         "Use this interview plan exactly. Ask one question at a time in order. "
-        "Wait for the candidate response before moving to the next question.\n\n"
+        "Wait for the candidate response before moving to the next question. "
+        "Do not ask any interview question that is not listed in this question set. "
+        "Do not reword the question in a way that changes its meaning.\n\n"
         f"Question set:\n{numbered}"
     )
     if extra_instruction:

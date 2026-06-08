@@ -5,6 +5,7 @@ import { Room, RoomEvent, ConnectionState } from "livekit-client";
 
 export default function LivekitInterview({ questions, onTranscriptChange, roomSeed }) {
   const roomRef = useRef(null);
+  const remoteAudioRef = useRef(null);
   const [status, setStatus] = useState("idle");
   const [transcript, setTranscript] = useState("");
   const [error, setError] = useState("");
@@ -20,11 +21,29 @@ export default function LivekitInterview({ questions, onTranscriptChange, roomSe
     setTranscript((prev) => `${prev}\n${role}: ${String(text).trim()}`.trim());
   };
 
+  const describeDisconnect = (reason) => {
+    if (reason === undefined || reason === null) return "connection lost";
+    return String(reason).replaceAll("_", " ").toLowerCase();
+  };
+
+  const getPromptQuestions = () =>
+    (questions || [])
+      .map((item) => (typeof item === "string" ? item : item?.question || JSON.stringify(item)))
+      .map((item) => String(item).trim())
+      .filter(Boolean);
+
+  const clearRemoteAudio = () => {
+    const container = remoteAudioRef.current;
+    if (!container) return;
+    container.replaceChildren();
+  };
+
   const stopSession = async () => {
     if (roomRef.current) {
       await roomRef.current.disconnect();
       roomRef.current = null;
     }
+    clearRemoteAudio();
     setStatus("ended");
   };
 
@@ -34,6 +53,7 @@ export default function LivekitInterview({ questions, onTranscriptChange, roomSe
         roomRef.current.disconnect();
         roomRef.current = null;
       }
+      clearRemoteAudio();
     };
   }, []);
 
@@ -46,10 +66,16 @@ export default function LivekitInterview({ questions, onTranscriptChange, roomSe
     setStatus("connecting");
 
     try {
+      const promptQuestions = getPromptQuestions();
       const tokenResponse = await fetch("/token", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ room_name: roomName }),
+        body: JSON.stringify({
+          room_name: roomName,
+          questions: promptQuestions,
+          instruction:
+            "Conduct a concise professional mock interview. Ask only the supplied questions, one at a time, in order.",
+        }),
       });
 
       if (!tokenResponse.ok) {
@@ -63,13 +89,61 @@ export default function LivekitInterview({ questions, onTranscriptChange, roomSe
       if (!serverUrl || !participantToken) {
         throw new Error("Token response missing server_url/url or participant_token/token");
       }
+      if (payload.agent_dispatch_error) {
+        setError(`Agent dispatch warning: ${payload.agent_dispatch_error}`);
+      }
 
       const room = new Room();
       roomRef.current = room;
 
       room.on(RoomEvent.ConnectionStateChanged, (state) => {
-        if (state === ConnectionState.Connected) setStatus("active");
-        if (state === ConnectionState.Disconnected) setStatus("ended");
+        if (state === ConnectionState.Connected) {
+          setStatus("active");
+          setError("");
+        }
+        if (state === ConnectionState.Reconnecting || state === ConnectionState.SignalReconnecting) {
+          setStatus("reconnecting");
+          setError("LiveKit connection interrupted. Reconnecting...");
+        }
+      });
+
+      room.on(RoomEvent.Reconnecting, () => {
+        setStatus("reconnecting");
+        setError("LiveKit media connection interrupted. Reconnecting...");
+      });
+
+      room.on(RoomEvent.SignalReconnecting, () => {
+        setStatus("reconnecting");
+        setError("LiveKit signaling connection interrupted. Reconnecting...");
+      });
+
+      room.on(RoomEvent.Reconnected, () => {
+        setStatus("active");
+        setError("");
+      });
+
+      room.on(RoomEvent.Disconnected, (reason) => {
+        clearRemoteAudio();
+        setStatus("ended");
+        if (reason !== undefined) {
+          setError(`LiveKit disconnected: ${describeDisconnect(reason)}.`);
+        }
+      });
+
+      room.on(RoomEvent.MediaDevicesError, (mediaError) => {
+        setError(`Microphone error: ${mediaError?.message || "permission or device unavailable"}`);
+      });
+
+      room.on(RoomEvent.TrackSubscribed, (track) => {
+        if (track.kind !== "audio") return;
+        const element = track.attach();
+        element.autoplay = true;
+        element.dataset.livekitTrackSid = track.sid || "";
+        remoteAudioRef.current?.appendChild(element);
+      });
+
+      room.on(RoomEvent.TrackUnsubscribed, (track) => {
+        track.detach().forEach((element) => element.remove());
       });
 
       room.on(RoomEvent.DataReceived, (data, participant) => {
@@ -87,12 +161,11 @@ export default function LivekitInterview({ questions, onTranscriptChange, roomSe
       });
 
       await room.connect(serverUrl, participantToken);
+
+      await room.startAudio();
       await room.localParticipant.setMicrophoneEnabled(true);
 
       // Send interview context so the LiveKit agent can align with interview requirements.
-      const promptQuestions = (questions || []).map((item) =>
-        typeof item === "string" ? item : item?.question || JSON.stringify(item)
-      );
       if (promptQuestions.length) {
         const encoder = new TextEncoder();
         const payloadBuffer = encoder.encode(
@@ -100,7 +173,7 @@ export default function LivekitInterview({ questions, onTranscriptChange, roomSe
             type: "interview_context",
             questions: promptQuestions,
             instruction:
-              "Conduct a concise professional interview focused on these questions and return clear, role-based responses.",
+              "Conduct a concise professional mock interview. Ask only the supplied questions, one at a time, in order.",
           })
         );
         await room.localParticipant.publishData(payloadBuffer, { reliable: true, topic: "interview_context" });
@@ -130,6 +203,7 @@ export default function LivekitInterview({ questions, onTranscriptChange, roomSe
         </button>
         <span className="text-xs text-slate-400">Status: {status}</span>
       </div>
+      <div ref={remoteAudioRef} className="hidden" aria-hidden="true" />
       <textarea className="field min-h-32" value={transcript} readOnly />
     </div>
   );
